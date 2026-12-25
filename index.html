@@ -14,6 +14,9 @@ table{width:100%;border-collapse:collapse;margin-top:18px;font-size:14px;backgro
 th,td{padding:10px;text-align:left;border-bottom:1px solid #334155;word-break:break-all;vertical-align:top}th{background:#172554;color:#bfdbfe;white-space:nowrap}
 .tag{display:inline-block;padding:1px 7px;border-radius:99px;background:#7c2d12;color:#fed7aa;font-size:12px}.ok{background:#14532d;color:#bbf7d0}
 .hist{margin-top:24px}.hist span{display:inline-block;margin:4px 6px 0 0;padding:5px 10px;background:#1e293b;border:1px solid #334155;border-radius:99px;cursor:pointer;font-size:13px}
+a.gbtn{display:inline-block;padding:4px 10px;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font-size:13px;white-space:nowrap;margin:2px 4px 2px 0}a.gbtn:hover{background:#2563eb}
+.panel{margin-top:18px;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:14px}.panel h2{font-size:16px;margin:0 0 8px}.panel iframe{width:100%;height:520px;border:1px solid #334155;border-radius:8px;background:#fff;margin-top:10px}
+button.sbtn{margin:2px 4px 2px 0;padding:6px 14px;font-size:14px;background:#334155}button.sbtn.on{background:#2563eb}
 @media(max-width:640px){th:nth-child(5),td:nth-child(5){display:none}table{font-size:13px}th,td{padding:8px 6px}}
 </style>
 </head>
@@ -80,17 +83,42 @@ async function lookup(line){
     error:res[1].status==='rejected'?'位置查询失败':''};
 }
 function render(rows){
-  var h='<table><tr><th>IP</th><th>反查域名</th><th>国家/城市</th><th>运营商/公司</th><th>ASN</th><th>类型</th></tr>';
+  var h='<table><tr><th>IP</th><th>反查域名</th><th>国家/城市</th><th>运营商/公司</th><th>ASN</th><th>类型</th><th>谷歌查询</th></tr>';
   rows.forEach(function(r){
-    if(r.error&&!r.ip){h+='<tr><td>'+esc(r.input)+'</td><td colspan="5">'+esc(r.error)+'</td></tr>';return}
+    if(r.error&&!r.ip){h+='<tr><td>'+esc(r.input)+'</td><td colspan="6">'+esc(r.error)+'</td></tr>';return}
     var type=(r.hosting===true?'<span class="tag">机房</span>':(r.hosting===false?'<span class="tag ok">非机房</span>':'未知'))+(r.proxy?' <span class="tag">代理</span>':'');
     h+='<tr><td>'+esc(r.ip)+(r.domain?'<br><small>'+esc(r.domain)+'</small>':'')+'</td>'
       +'<td>'+(r.ptr?esc(r.ptr):'无反向解析')+'</td>'
       +'<td>'+esc(r.country||'')+(r.code?' ('+esc(r.code)+')':'')+'<br>'+esc([r.region,r.city].filter(Boolean).join(' / '))+'</td>'
       +'<td>'+esc(r.isp||r.org||'')+(r.org&&r.org!==r.isp?'<br><small>'+esc(r.org)+'</small>':'')+'</td>'
-      +'<td>'+esc(r.asn||'')+'</td><td>'+type+(r.src?'<br><small>'+esc(r.src)+'</small>':'')+'</td></tr>';
+      +'<td>'+esc(r.asn||'')+'</td><td>'+type+(r.src?'<br><small>'+esc(r.src)+'</small>':'')+'</td>'
+      +'<td><a class="gbtn" target="_blank" rel="noopener" href="https://www.google.com/search?q='+encodeURIComponent(r.ip)+'">谷歌查询 IP</a>'
+      +(r.ptr?'<a class="gbtn" target="_blank" rel="noopener" href="https://www.google.com/search?q='+encodeURIComponent(r.ptr)+'">谷歌查询域名</a>':'')
+      +'</td></tr>';
   });
-  out.innerHTML=h+'</table>';
+  h+='</table>';
+  var first=rows.filter(function(r){return r.ip})[0];
+  if(first){
+    h+='<div class="panel"><h2>搜索结果（与反查同时显示）</h2>'
+      +'<div class="sub">谷歌禁止把搜索页嵌入其它网站（实测 X-Frame-Options 拦截），所以谷歌用按钮新窗口打开；下面内嵌必应搜索预览，查询时同时出结果。</div>'
+      +'<div>'
+      +'<a class="gbtn" target="_blank" rel="noopener" href="https://www.google.com/search?q='+encodeURIComponent(first.ip)+'">谷歌搜 IP</a>'
+      +(first.ptr?'<a class="gbtn" target="_blank" rel="noopener" href="https://www.google.com/search?q='+encodeURIComponent(first.ptr)+'">谷歌搜域名</a>':'')
+      +'</div><div style="margin-top:8px">'
+      +'<button class="sbtn on" data-q="'+esc(first.ip)+'">必应预览：'+esc(first.ip)+'</button>'
+      +(first.ptr?'<button class="sbtn" data-q="'+esc(first.ptr)+'">必应预览：'+esc(first.ptr)+'</button>':'')
+      +'</div>'
+      +'<iframe id="searchFrame" src="https://www.bing.com/search?q='+encodeURIComponent(first.ip)+'" loading="lazy"></iframe>'
+      +'</div>';
+  }
+  out.innerHTML=h;
+  Array.prototype.forEach.call(out.querySelectorAll('.sbtn'),function(b){
+    b.onclick=function(){
+      Array.prototype.forEach.call(out.querySelectorAll('.sbtn'),function(x){x.classList.remove('on')});
+      b.classList.add('on');
+      document.getElementById('searchFrame').src='https://www.bing.com/search?q='+encodeURIComponent(b.getAttribute('data-q'));
+    };
+  });
 }
 function saveHist(lines){
   var h=[];try{h=JSON.parse(localStorage.getItem('ipHist')||'[]')}catch(e){}
