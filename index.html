@@ -16,6 +16,10 @@ th,td{padding:10px;text-align:left;border-bottom:1px solid #334155;word-break:br
 .hist{margin-top:24px}.hist span{display:inline-block;margin:4px 6px 0 0;padding:5px 10px;background:#1e293b;border:1px solid #334155;border-radius:99px;cursor:pointer;font-size:13px}
 a.gbtn{display:inline-block;padding:4px 10px;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font-size:13px;white-space:nowrap;margin:2px 4px 2px 0}a.gbtn:hover{background:#2563eb}
 @media(max-width:640px){th:nth-child(5),td:nth-child(5){display:none}table{font-size:13px}th,td{padding:8px 6px}}
+.panel{margin-top:18px;background:#1e293b;border-radius:10px;padding:14px}.panel h3{margin:0 0 10px;font-size:16px}
+.dom{display:inline-block;margin:3px 6px 3px 0;padding:5px 11px;background:#14532d;color:#bbf7d0;border-radius:99px;font-size:14px}
+.res{padding:10px 0;border-bottom:1px solid #334155}.res a{color:#93c5fd;text-decoration:none;font-size:15px}.res small{color:#94a3b8;word-break:break-all}.res p{margin:4px 0 0;color:#cbd5e1;font-size:13px}
+.toggle button{padding:6px 14px;font-size:13px;margin:0 6px 10px 0}
 </style>
 </head>
 <body><div class="wrap">
@@ -23,7 +27,7 @@ a.gbtn{display:inline-block;padding:4px 10px;border-radius:8px;background:#1d4ed
 <div class="sub">输入 IP（可带端口，如 45.129.141.180:9981）或域名，多行批量查。反向解析来自 dns.google；位置/运营商 http 版走 ip-api.com 中文，https 版走 ipwho.is（国家名转中文，失败时 ipapi.co 兜底）。</div>
 <textarea id="input" placeholder="45.129.141.180:9981&#10;185.112.249.46&#10;example.com"></textarea>
 <div><button id="go">查询</button> <button id="clear" class="ghost">清空历史</button></div>
-<div id="out"></div>
+<div id="out"></div><div id="panel"></div>
 <div class="hist" id="hist"></div>
 </div>
 <script>
@@ -115,9 +119,60 @@ async function run(){
   go.disabled=true;go.textContent='查询中…';
   var rows=[];
   for(var i=0;i<lines.length;i++){rows.push(await lookup(lines[i]));render(rows)}
-  saveHist(lines);
+  saveHist(lines); showPanel(rows);
   go.disabled=false;go.textContent='查询';
 }
+
+async function showPanel(rows){
+  var panel=document.getElementById('panel');
+  var r=rows.filter(function(x){return x.ip})[0];
+  if(!r){panel.innerHTML='';return}
+  panel.innerHTML='<div class="panel"><h3>绑定域名与搜索结果</h3><div class="sub">加载中…</div></div>';
+  try{
+    var resp=await fetch('/api/domains?ip='+encodeURIComponent(r.ip));
+    if(!resp.ok)throw new Error('no backend');
+    var d=await resp.json();
+    if(d.verified&&d.verified.length){
+      try{
+        var r2=await fetch('/api/search?q='+encodeURIComponent(d.verified[0].domain));
+        var d2=await r2.json();
+        renderPanel(r,d,d2.results,d2.source,d.verified[0].domain);return;
+      }catch(e){}
+    }
+    renderPanel(r,d,d.results,d.search_source,r.ip);
+  }catch(e){
+    panel.innerHTML='<div class="panel"><h3>搜索结果</h3><div class="sub">此版本没有后端，点表格里的谷歌查询按钮打开搜索。群晖版可在此直接显示。</div></div>';
+  }
+}
+function renderPanel(r,d,results,src,q){
+  var panel=document.getElementById('panel');
+  var doms=(d.verified||[]).map(function(x){return '<span class="dom">'+esc(x.domain)+'</span><small>'+esc(x.source)+'</small>'}).join('<br>');
+  var h='<div class="panel"><h3>绑定域名（已验证解析到 '+esc(r.ip)+'）</h3>'
+    +(doms||'<div class="sub">没挖到已验证的绑定域名（未验证候选 '+(d.unverified_count||0)+' 个，不列）</div>')
+    +'<h3 style="margin-top:18px">搜索结果（'+esc(src)+'）</h3>'
+    +'<div class="toggle"><button data-q="'+esc(r.ip)+'">搜 IP</button>'
+    +(r.ptr?'<button data-q="'+esc(r.ptr)+'" class="ghost">搜反查域名</button>':'')
+    +((d.verified||[]).length?'<button data-q="'+esc(d.verified[0].domain)+'" class="ghost">搜绑定域名</button>':'')
+    +'</div>';
+  if(!results||!results.length)h+='<div class="sub">「'+esc(q)+'」没有搜索结果</div>';
+  (results||[]).forEach(function(x){
+    h+='<div class="res"><a target="_blank" rel="noopener" href="'+esc(x.url)+'">'+esc(x.title)+'</a><br><small>'+esc(x.url)+'</small>'+(x.snippet?'<p>'+esc(x.snippet)+'</p>':'')+'</div>';
+  });
+  h+='</div>';
+  panel.innerHTML=h;
+  Array.prototype.forEach.call(panel.querySelectorAll('.toggle button'),function(b){
+    b.onclick=async function(){
+      var q2=b.getAttribute('data-q');
+      b.textContent='搜索中…';
+      try{
+        var resp=await fetch('/api/search?q='+encodeURIComponent(q2));
+        var d2=await resp.json();
+        renderPanel(r,d,d2.results,d2.source,q2);
+      }catch(e){b.textContent='失败'}
+    };
+  });
+}
+
 go.onclick=run;
 document.getElementById('clear').onclick=function(){localStorage.removeItem('ipHist');showHist()};
 showHist();
