@@ -20,12 +20,14 @@ a.gbtn{display:inline-block;padding:4px 10px;border-radius:8px;background:#1d4ed
 .dom{display:inline-block;margin:3px 6px 3px 0;padding:5px 11px;background:#14532d;color:#bbf7d0;border-radius:99px;font-size:14px}
 .res{padding:10px 0;border-bottom:1px solid #334155}.res a{color:#93c5fd;text-decoration:none;font-size:15px}.res small{color:#94a3b8;word-break:break-all}.res p{margin:4px 0 0;color:#cbd5e1;font-size:13px}
 .toggle button{padding:6px 14px;font-size:13px;margin:0 6px 10px 0}
+.domu{display:inline-block;margin:3px 6px 3px 0;padding:5px 11px;background:#334155;color:#94a3b8;border-radius:99px;font-size:14px}
+.grey{color:#94a3b8}.rangewrap{overflow-x:auto}
 </style>
 </head>
 <body><div class="wrap">
 <h1>IP 反查域名</h1>
-<div class="sub">输入 IP（可带端口，如 45.129.141.180:9981）或域名，多行批量查。反向解析来自 dns.google；位置/运营商 http 版走 ip-api.com 中文，https 版走 ipwho.is（国家名转中文，失败时 ipapi.co 兜底）。</div>
-<textarea id="input" placeholder="45.129.141.180:9981&#10;185.112.249.46&#10;example.com"></textarea>
+<div class="sub">输入 IP（可带端口，如 45.129.141.180:9981）、域名，或网段（如 188.83.255.0/24，只输 188.83.255 也当 /24），多行批量查。反向解析来自 dns.google；位置/运营商 http 版走 ip-api.com 中文，https 版走 ipwho.is（国家名转中文，失败时 ipapi.co 兜底）。</div>
+<textarea id="input" placeholder="45.129.141.180:9981&#10;185.112.249.46&#10;188.83.255.0/24&#10;example.com"></textarea>
 <div><button id="go">查询</button> <button id="clear" class="ghost">清空历史</button></div>
 <div id="out"></div><div id="panel"></div>
 <div class="hist" id="hist"></div>
@@ -34,7 +36,11 @@ a.gbtn{display:inline-block;padding:4px 10px;border-radius:8px;background:#1d4ed
 var input=document.getElementById('input'),out=document.getElementById('out'),go=document.getElementById('go');
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 function parseLine(s){
-  s=s.trim().replace(/^https?:\/\//i,'').split('/')[0];
+  s=s.trim().replace(/^https?:\/\//i,'');
+  var rm=s.match(/^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/);
+  if(rm)return{range:rm[1]+'/'+rm[2]};
+  if(/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(s))return{range:s+'.0/24'};
+  s=s.split('/')[0];
   var m=s.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/);
   if(m)return{ip:m[1]};
   s=s.replace(/:\d+$/,'');
@@ -117,9 +123,16 @@ async function run(){
   var lines=input.value.split(/\n/).map(function(s){return s.trim()}).filter(Boolean);
   if(!lines.length)return;
   go.disabled=true;go.textContent='查询中…';
-  var rows=[];
-  for(var i=0;i<lines.length;i++){rows.push(await lookup(lines[i]));render(rows)}
-  saveHist(lines); showPanel(rows);
+  var rows=[],ranges=[];
+  for(var i=0;i<lines.length;i++){
+    var p=parseLine(lines[i]);
+    if(p&&p.range){ranges.push(p.range);continue}
+    rows.push(await lookup(lines[i]));render(rows);
+  }
+  if(!rows.length)out.innerHTML='';
+  saveHist(lines);
+  if(rows.length)await showPanel(rows);else document.getElementById('panel').innerHTML='';
+  for(var j=0;j<ranges.length;j++)await showRange(ranges[j]);
   go.disabled=false;go.textContent='查询';
 }
 
@@ -147,8 +160,14 @@ async function showPanel(rows){
 function renderPanel(r,d,results,src,q){
   var panel=document.getElementById('panel');
   var doms=(d.verified||[]).map(function(x){return '<span class="dom">'+esc(x.domain)+'</span><small>'+esc(x.source)+'</small>'}).join('<br>');
+  var unv=(d.unverified||[]).map(function(x){
+    var to=(x.resolves_to&&x.resolves_to.length)?('现解析到 '+x.resolves_to.join(', ')):'无解析';
+    return '<span class="domu">'+esc(x.domain)+'</span><small class="grey">'+to+' · '+esc(x.source)+'</small>';
+  }).join('<br>');
   var h='<div class="panel"><h3>绑定域名（已验证解析到 '+esc(r.ip)+'）</h3>'
-    +(doms||'<div class="sub">没挖到已验证的绑定域名（未验证候选 '+(d.unverified_count||0)+' 个，不列）</div>')
+    +(doms||'<div class="sub">没挖到已验证的绑定域名</div>')
+    +(unv?'<h3 style="margin-top:14px" class="grey">未验证候选（历史记录里有、现在没解析到这个 IP，自己判断）</h3>'+unv:'')
+    +(d.ht_error?'<div class="sub">'+esc(d.ht_error)+'</div>':'')
     +'<h3 style="margin-top:18px">搜索结果（'+esc(src)+'）</h3>'
     +'<div class="toggle"><button data-q="'+esc(r.ip)+'">搜 IP</button>'
     +(r.ptr?'<button data-q="'+esc(r.ptr)+'" class="ghost">搜反查域名</button>':'')
@@ -173,6 +192,37 @@ function renderPanel(r,d,results,src,q){
   });
 }
 
+async function showRange(net){
+  var panel=document.getElementById('panel');
+  var div=document.createElement('div');
+  div.innerHTML='<div class="panel"><h3>网段 '+esc(net)+'</h3><div class="sub">查询中，/24 要查 256 个 IP，稍等…</div></div>';
+  panel.appendChild(div);
+  try{
+    var resp=await fetch('/api/range?net='+encodeURIComponent(net));
+    if(!resp.ok)throw new Error('no backend');
+    var d=await resp.json();
+    if(d.error){div.innerHTML='<div class="panel"><h3>网段 '+esc(net)+'</h3><div class="sub">'+esc(d.error)+'</div></div>';return}
+    var withPtr=d.rows.filter(function(x){return x.ptr}).length;
+    var withBound=d.rows.filter(function(x){return x.verified&&x.verified.length}).length;
+    var h='<div class="panel"><h3>网段 '+esc(d.network)+'（'+d.total+' 个 IP，有反查域名 '+withPtr+' 个，有已验证绑定域名 '+withBound+' 个）</h3>'
+      +'<div class="sub">绑定域名被动 DNS 查了 '+d.bound_checked+' 个'
+      +(d.bound_unchecked?('，剩 '+d.bound_unchecked+' 个没查（免费额度用完，缓存里有的直接用，明天额度恢复再查）'):'，全部查完')
+      +'</div><div class="rangewrap"><table><tr><th>IP</th><th>反查域名</th><th>绑定域名</th></tr>';
+    d.rows.forEach(function(x){
+      var b=(x.verified||[]).map(function(v){return '<span class="dom">'+esc(v)+'</span>'}).join(' ')
+        +((x.unverified||[]).map(function(u){
+          var to=(u.resolves_to&&u.resolves_to.length)?('现解析到 '+u.resolves_to.join(', ')):'无解析';
+          return '<span class="domu">'+esc(u.domain)+'</span><small class="grey">'+to+'</small>';
+        }).join(' '));
+      if(!b)b=x.bound_checked?'<span class="grey">空</span>':'<span class="grey">没查</span>';
+      h+='<tr><td>'+esc(x.ip)+'</td><td>'+(x.ptr?esc(x.ptr):'<span class="grey">空</span>')+'</td><td>'+b+'</td></tr>';
+    });
+    h+='</table></div></div>';
+    div.innerHTML=h;
+  }catch(e){
+    div.innerHTML='<div class="panel"><h3>网段 '+esc(net)+'</h3><div class="sub">此版本没有后端，网段查请用群晖版。</div></div>';
+  }
+}
 go.onclick=run;
 document.getElementById('clear').onclick=function(){localStorage.removeItem('ipHist');showHist()};
 showHist();
