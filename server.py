@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # IP 反查域名 群晖后端: 静态页 + /api/search + /api/domains
 # 谷歌搜索页是 JS 空壳抓不到结果, 实测后搜索走必应(cc=US)并标明来源;
-# 绑定域名走 hackertarget 被动 DNS + 搜索文本提取, 逐个 dns.google A 记录验证。
-import json, os, re, html, base64, urllib.request, urllib.parse
+# 绑定域名只来自被动 DNS 数据源(robtex/mnemonic/urlscan/hackertarget), 逐个 dns.google A 记录验证; 搜索结果只展示不提取候选(太脏)。
+import json, os, re, html, base64, ipaddress, time, threading, urllib.request, urllib.parse, urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
 PROXY = 'http://192.168.6.2:7890'
@@ -65,53 +66,254 @@ DOMAIN_RE = re.compile(r'\b(?:[a-z0-9-]+\.)+(?:com|net|org|xyz|top|site|online|i
 SKIP = ('google.com', 'bing.com', 'microsoft.com', 'duckduckgo.com', 'wikipedia.org',
         'hackertarget.com', 'vodafone.cz')  # vodafone.cz 是运营商 PTR 域, 不算绑定
 
-def verify_domain(domain, ip):
+def resolve_a(domain):
     try:
         req = urllib.request.Request(
             'https://dns.google/resolve?name=' + urllib.parse.quote(domain) + '&type=A',
             headers={'User-Agent': UA})
         with urllib.request.urlopen(req, timeout=8) as r:
             j = json.loads(r.read().decode())
-        return any(a.get('type') == 1 and a.get('data') == ip for a in j.get('Answer') or [])
+        return [a['data'] for a in j.get('Answer') or [] if a.get('type') == 1]
     except Exception:
-        return False
+        return []
+
+def verify_domain(domain, ip):
+    return ip in resolve_a(domain)
+
+class Quota(Exception):
+    pass
+
+# ---- 本地缓存(省额度): cache.json, 按 源:IP 存候选列表, 3 天有效 ----
+CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cache.json')
+_cache_lock = threading.Lock()
+try:
+    _cache = json.load(open(CACHE_FILE))
+except Exception:
+    _cache = {}
+def cache_get(key):
+    with _cache_lock:
+        e = _cache.get(key)
+    if e and time.time() - e.get('ts', 0) < 3 * 86400:
+        return e.get('v')
+    return None
+_cache_last_save = [0]
+def cache_flush():
+    with _cache_lock:
+        _cache_last_save[0] = time.time()
+        try:
+            with open(CACHE_FILE + '.tmp', 'w') as f:
+                json.dump(_cache, f)
+            os.replace(CACHE_FILE + '.tmp', CACHE_FILE)
+        except Exception:
+            pass
+def cache_put(key, v):
+    with _cache_lock:
+        _cache[key] = {'ts': time.time(), 'v': v}
+    if time.time() - _cache_last_save[0] > 10:
+        cache_flush()
+
+def _dead(name, ttl):
+    e = _cache.get(name + '_quota_dead') or {}
+    return [bool(e.get('v')) and time.time() - e.get('ts', 0) < ttl]
+_ht_quota_dead = _dead('ht', 86400)
+_robtex_dead = _dead('robtex', 3600)      # robtex 免费 10 次/小时
+_mnemonic_dead = _dead('mnemonic', 86400) # mnemonic 免费额度用完回 402
+def hackertarget(ip):
+    hit = cache_get('ht:' + ip)
+    if hit is not None:
+        return hit
+    if _ht_quota_dead[0]:
+        raise Quota('API count exceeded - Increase Quota with Membership')
+    txt = fetch('https://api.hackertarget.com/reverseiplookup/?q=' + urllib.parse.quote(ip))
+    low = txt.lower()
+    if 'exceeded' in low or 'api count' in low or 'rate limit' in low:
+        _ht_quota_dead[0] = True
+        cache_put('ht_quota_dead', True)
+        raise Quota(txt.strip()[:120])
+    out = []
+    for line in txt.splitlines():
+        d = line.strip().lower()
+        if re.match(r'^[a-z0-9.-]+\.[a-z]{2,}$', d):
+            out.append(d)
+    cache_put('ht:' + ip, out)
+    return out
+
+def _clean(domains):
+    out = []
+    for d in domains:
+        d = (d or '').strip().lower().rstrip('.')
+        if re.match(r'^[a-z0-9.-]+\.[a-z]{2,}$', d) and d not in out:
+            out.append(d)
+    return out
+
+def robtex(ip):
+    hit = cache_get('robtex:' + ip)
+    if hit is not None:
+        return hit
+    if _robtex_dead[0]:
+        raise Quota('robtex rate limit')
+    j = json.loads(fetch('https://freeapi.robtex.com/ipquery/' + urllib.parse.quote(ip)))
+    if j.get('status') == 'ratelimited':
+        _robtex_dead[0] = True
+        cache_put('robtex_quota_dead', True)
+        raise Quota('robtex rate limit')
+    out = _clean([(item.get('o') or '') for key in ('act', 'pas') for item in j.get(key) or []])
+    cache_put('robtex:' + ip, out)
+    return out
+
+def mnemonic(ip):
+    hit = cache_get('mnemonic:' + ip)
+    if hit is not None:
+        return hit
+    if _mnemonic_dead[0]:
+        raise Quota('mnemonic quota')
+    try:
+        j = json.loads(fetch('https://api.mnemonic.no/pdns/v3/' + urllib.parse.quote(ip) + '?limit=50'))
+    except urllib.error.HTTPError as e:
+        if e.code == 402:
+            _mnemonic_dead[0] = True
+            cache_put('mnemonic_quota_dead', True)
+            raise Quota('mnemonic quota')
+        raise
+    out = _clean([(item.get('query') or '') for item in j.get('data') or []
+                  if item.get('rrtype') in ('a', 'aaaa', None)])
+    cache_put('mnemonic:' + ip, out)
+    return out
+
+def urlscan(ip):
+    hit = cache_get('urlscan:' + ip)
+    if hit is not None:
+        return hit
+    j = json.loads(fetch('https://urlscan.io/api/v1/search/?q=' +
+                         urllib.parse.quote('ip:' + ip) + '&size=100'))
+    doms = []
+    for r in j.get('results') or []:
+        page = r.get('page') or {}
+        if page.get('ip') != ip:  # ip: 搜索会命中页面引用的其它 IP, 只留页面本身在这个 IP 的
+            continue
+        doms.append(page.get('domain') or '')
+        doms.append((r.get('task') or {}).get('domain') or '')
+    out = _clean(doms)
+    cache_put('urlscan:' + ip, out)
+    return out
+
+SOURCES = [('robtex 被动 DNS', robtex), ('mnemonic 被动 DNS', mnemonic),
+           ('urlscan.io', urlscan), ('hackertarget 被动 DNS', hackertarget)]
+
+def passive_candidates(ip, include_urlscan=True):
+    """返回 ({domain: source}, ht_error, ht_ok)。只用被动 DNS 数据源。"""
+    candidates, ht_error, ht_ok, checked = {}, '', False, 0
+    def run(name_fn):
+        name, fn = name_fn
+        try:
+            return name, fn(ip), ''
+        except Quota as e:
+            return name, None, str(e)
+        except Exception:
+            return name, [], ''
+    srcs = SOURCES if include_urlscan else [x for x in SOURCES if not x[0].startswith('urlscan')]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for name, doms, err in ex.map(run, srcs):
+            if doms is None:
+                ht_error = err
+                continue
+            checked += 1
+            if name.startswith('hackertarget'):
+                ht_ok = True
+            for d in doms:
+                candidates.setdefault(d, name)
+    return candidates, ht_error, ht_ok, checked
 
 def bound_domains(ip):
-    candidates = {}  # domain -> source
-    # 1) hackertarget 被动 DNS (免费额度)
-    try:
-        txt = fetch('https://api.hackertarget.com/reverseiplookup/?q=' + urllib.parse.quote(ip))
-        for line in txt.splitlines():
-            d = line.strip().lower()
-            if re.match(r'^[a-z0-9.-]+\.[a-z]{2,}$', d):
-                candidates[d] = 'hackertarget 被动 DNS'
-    except Exception:
-        pass
-    # 2) 搜索结果文本提取
-    s = search(ip)
-    for r in s['results']:
-        for text in (r['title'], r['url'], r['snippet']):
-            for d in DOMAIN_RE.findall(text.lower()):
-                candidates.setdefault(d, s['source'] + '搜索提取')
+    candidates, ht_error, _, _checked = passive_candidates(ip)
+    if ht_error:
+        ht_error = 'hackertarget 免费额度已用完（其它被动 DNS 源照常查）: ' + ht_error
+    s = search(ip)  # 搜索结果只展示, 不提取候选
+    ptr = ptr_lookup(ip)
     verified, unverified = [], []
     for d, src in list(candidates.items())[:40]:
-        if any(d == k or d.endswith('.' + k) for k in SKIP):
+        if d == ptr or any(d == k or d.endswith('.' + k) for k in SKIP):
             continue
-        if verify_domain(d, ip):
+        ips = resolve_a(d)
+        if ip in ips:
             verified.append({'domain': d, 'source': src})
         else:
-            unverified.append(d)
-    return {'ip': ip, 'verified': verified, 'unverified_count': len(unverified),
+            unverified.append({'domain': d, 'source': src, 'resolves_to': ips})
+    return {'ip': ip, 'verified': verified, 'unverified': unverified,
+            'unverified_count': len(unverified), 'ht_error': ht_error,
             'search_source': s['source'], 'results': s['results']}
+
+def ptr_lookup(ip):
+    name = '.'.join(reversed(ip.split('.'))) + '.in-addr.arpa'
+    try:
+        req = urllib.request.Request(
+            'https://dns.google/resolve?name=' + name + '&type=PTR',
+            headers={'User-Agent': UA})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            j = json.loads(r.read().decode())
+        a = [x['data'].rstrip('.') for x in j.get('Answer') or [] if x.get('type') == 12]
+        return a[0] if a else None
+    except Exception:
+        return None
+
+def range_lookup(net_str):
+    net_str = net_str.strip()
+    if re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}$', net_str):
+        net_str += '.0/24'
+    net = ipaddress.ip_network(net_str, strict=False)
+    if net.num_addresses > 256:
+        return {'error': '网段太大, 最多查 /24 (256 个), 你输入的是 /%d' % net.prefixlen, 'rows': []}
+    ips = [str(x) for x in net]
+    with ThreadPoolExecutor(max_workers=24) as ex:
+        ptrs = list(ex.map(ptr_lookup, ips))
+    rows = [{'ip': ip, 'ptr': p, 'verified': [], 'unverified': [], 'bound_checked': False}
+            for ip, p in zip(ips, ptrs)]
+    # 绑定域名: hackertarget 免费额度有限, 分批查, 超限即停并注明
+    checked, quota_hit = 0, ''
+    BATCH = 24
+    for i in range(0, len(rows), BATCH):
+        batch = rows[i:i+BATCH]
+        def job(row):
+            cand_map, ht_err, ht_ok, src_checked = passive_candidates(row['ip'], include_urlscan=False)  # 网段查跳过 urlscan(慢且只有30天), 单查才用
+            row['_bound_checked'] = src_checked > 0
+            row['_ht_ok'] = ht_ok
+            v, u = [], []
+            for d in cand_map:
+                if d == row['ptr']:
+                    continue
+                if any(d == k or d.endswith('.' + k) for k in SKIP):
+                    continue
+                resolved = resolve_a(d)
+                if row['ip'] in resolved:
+                    v.append(d)
+                else:
+                    u.append({'domain': d, 'resolves_to': resolved})
+            return row, (v, u), ht_err
+        with ThreadPoolExecutor(max_workers=BATCH) as ex:
+            results = list(ex.map(job, batch))
+        for row, res, err in results:
+            if err and not quota_hit:
+                quota_hit = err
+            row['verified'], row['unverified'] = res
+            row['bound_checked'] = row.pop('_bound_checked', False)
+            if row['bound_checked']:
+                checked += 1
+    cache_flush()
+    ht_checked = sum(1 for r in rows if r.pop('_ht_ok', False))
+    return {'network': str(net), 'total': len(rows), 'rows': rows,
+            'bound_checked': checked, 'bound_unchecked': len(rows) - checked,
+            'ht_checked': ht_checked, 'quota_error': quota_hit}
 
 class H(SimpleHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
-        if u.path in ('/api/search', '/api/domains', '/api/google'):
+        if u.path in ('/api/search', '/api/domains', '/api/google', '/api/range'):
             qs = urllib.parse.parse_qs(u.query)
             try:
                 if u.path == '/api/domains':
                     data = bound_domains((qs.get('ip') or [''])[0])
+                elif u.path == '/api/range':
+                    data = range_lookup((qs.get('net') or [''])[0])
                 else:
                     data = search((qs.get('q') or [''])[0])
             except Exception as e:
