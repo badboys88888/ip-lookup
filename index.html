@@ -19,7 +19,7 @@ th,td{padding:10px;text-align:left;border-bottom:1px solid #334155;word-break:br
 </head>
 <body><div class="wrap">
 <h1>IP 反查域名</h1>
-<div class="sub">输入 IP（可带端口，如 45.129.141.180:9981）或域名，多行批量查。反向解析来自 dns.google，位置/运营商来自 ipwho.is（失败时 ipapi.co 兜底）。</div>
+<div class="sub">输入 IP（可带端口，如 45.129.141.180:9981）或域名，多行批量查。反向解析来自 dns.google；位置/运营商 http 版走 ip-api.com 中文，https 版走 ipwho.is（国家名转中文，失败时 ipapi.co 兜底）。</div>
 <textarea id="input" placeholder="45.129.141.180:9981&#10;185.112.249.46&#10;example.com"></textarea>
 <div><button id="go">查询</button> <button id="clear" class="ghost">清空历史</button></div>
 <div id="out"></div>
@@ -49,14 +49,24 @@ async function ptr(ip){
   var a=(j.Answer||[]).filter(function(x){return x.type===12});
   return a.length?a[0].data.replace(/\.$/,''):null;
 }
+function zhCountry(code,fallback){
+  try{return new Intl.DisplayNames(['zh-CN'],{type:'region'}).of(code)||fallback}catch(e){return fallback}
+}
 async function geo(ip){
+  if(location.protocol==='http:'){
+    try{
+      var r0=await fetch('http://ip-api.com/json/'+ip+'?lang=zh-CN&fields=status,country,countryCode,regionName,city,isp,org,as,reverse,hosting,proxy');
+      var j0=await r0.json();
+      if(j0.status==='success')return{country:j0.country,code:j0.countryCode,city:j0.city,region:j0.regionName,isp:j0.isp,org:j0.org,asn:j0.as,hosting:j0.hosting,proxy:j0.proxy,src:'ip-api.com（中文）'};
+    }catch(e){}
+  }
   try{
     var r=await fetch('https://ipwho.is/'+ip);var j=await r.json();
-    if(j.success)return{country:j.country,code:j.country_code,city:j.city,region:j.region,isp:(j.connection||{}).isp,org:(j.connection||{}).org,asn:(j.connection||{}).asn?('AS'+j.connection.asn):'',hosting:(j.connection||{}).type==='hosting',src:'ipwho.is'};
+    if(j.success)return{country:zhCountry(j.country_code,j.country),code:j.country_code,city:j.city,region:j.region,isp:(j.connection||{}).isp,org:(j.connection||{}).org,asn:(j.connection||{}).asn?('AS'+j.connection.asn):'',hosting:(j.connection||{}).type==='hosting',src:'ipwho.is'};
   }catch(e){}
   var r2=await fetch('https://ipapi.co/'+ip+'/json/');var k=await r2.json();
   if(k.error)throw new Error(k.reason||'查询失败');
-  return{country:k.country_name,code:k.country_code,city:k.city,region:k.region,isp:k.org,org:k.org,asn:k.asn||'',hosting:null,src:'ipapi.co'};
+  return{country:zhCountry(k.country_code,k.country_name),code:k.country_code,city:k.city,region:k.region,isp:k.org,org:k.org,asn:k.asn||'',hosting:null,src:'ipapi.co'};
 }
 async function lookup(line){
   var p=parseLine(line);
@@ -66,14 +76,14 @@ async function lookup(line){
   var res=await Promise.allSettled([ptr(ip),geo(ip)]);
   var g=res[1].status==='fulfilled'?res[1].value:{};
   return{input:line,ip:ip,domain:p.domain||'',ptr:res[0].status==='fulfilled'?res[0].value:null,
-    country:g.country,code:g.code,city:g.city,region:g.region,isp:g.isp,org:g.org,asn:g.asn,hosting:g.hosting,src:g.src,
+    country:g.country,code:g.code,city:g.city,region:g.region,isp:g.isp,org:g.org,asn:g.asn,hosting:g.hosting,proxy:g.proxy,src:g.src,
     error:res[1].status==='rejected'?'位置查询失败':''};
 }
 function render(rows){
   var h='<table><tr><th>IP</th><th>反查域名</th><th>国家/城市</th><th>运营商/公司</th><th>ASN</th><th>类型</th></tr>';
   rows.forEach(function(r){
     if(r.error&&!r.ip){h+='<tr><td>'+esc(r.input)+'</td><td colspan="5">'+esc(r.error)+'</td></tr>';return}
-    var type=r.hosting===true?'<span class="tag">机房</span>':(r.hosting===false?'<span class="tag ok">非机房</span>':'未知');
+    var type=(r.hosting===true?'<span class="tag">机房</span>':(r.hosting===false?'<span class="tag ok">非机房</span>':'未知'))+(r.proxy?' <span class="tag">代理</span>':'');
     h+='<tr><td>'+esc(r.ip)+(r.domain?'<br><small>'+esc(r.domain)+'</small>':'')+'</td>'
       +'<td>'+(r.ptr?esc(r.ptr):'无反向解析')+'</td>'
       +'<td>'+esc(r.country||'')+(r.code?' ('+esc(r.code)+')':'')+'<br>'+esc([r.region,r.city].filter(Boolean).join(' / '))+'</td>'
